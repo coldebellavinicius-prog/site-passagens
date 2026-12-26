@@ -1,0 +1,146 @@
+name: Site de passagens
+# >>> EDITE AQUI: rotas, datas e preço bom (preco_max) <<<
+env:
+  ROTAS: |
+    {"rotas": [
+      {"origem": "XAP", "destino": "GRU", "de": "2027-03-10", "ate": "2027-03-14", "preco_max": 600},
+      {"origem": "XAP", "destino": "GIG", "de": "2027-03-10", "ate": "2027-03-14", "volta_apos_dias": 5, "preco_max": 1200},
+      {"origem": "GRU", "destino": "LIS", "de": "2027-03-10", "ate": "2027-03-14", "volta_apos_dias": 10, "preco_max": 4000}
+    ]}
+on:
+  schedule:
+    - cron: "30 11,23 * * *"   # 8h30 e 20h30 de Brasília
+  workflow_dispatch:
+permissions:
+  pages: write
+  id-token: write
+concurrency:
+  group: site
+jobs:
+  site:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment:
+      name: github-pages
+      url: ${{ steps.publicar.outputs.page_url }}
+    steps:
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - run: pip install fast-flights==3.1.0 typing_extensions==4.15.0
+      - name: Buscar e montar o site
+        shell: python {0}
+        run: |
+          import json, os, re, time, urllib.parse, urllib.request
+          import xml.etree.ElementTree as ET
+          from datetime import date, datetime, timedelta, timezone
+          from fast_flights import FlightQuery, Passengers, create_query, fetch_flights_html
+          from selectolax.lexbor import LexborHTMLParser
+
+          PROGRAMAS = {"Smiles": "Smiles", "Latam Pass": "Latam", "Azul Fidelidade": "Azul",
+              "Livelo": "Livelo", "Esfera Santander": "Esfera", "TAP Miles&Go": "TAP",
+              "Iberia Plus": "Iberia", "AAdvantage": "AAdvantage|American Airlines",
+              "United MileagePlus": "MileagePlus|United Airlines", "Flying Blue": "Flying Blue",
+              "LifeMiles": "LifeMiles", "ConnectMiles": "ConnectMiles"}
+
+          PAGINA = r"""<!doctype html><html lang="pt-BR"><head><meta charset="utf-8">
+          <meta name="viewport" content="width=device-width,initial-scale=1"><title>Rastreador de passagens</title>
+          <style>:root{color-scheme:light dark}body{font:15px system-ui,sans-serif;max-width:900px;margin:auto;padding:16px}
+          button,select,input{font:inherit;padding:8px;margin:0 6px 8px 0}.on{border-bottom:3px solid #2563eb;font-weight:700}
+          table{width:100%;border-collapse:collapse}td,th{padding:8px;border-bottom:1px solid #8884;text-align:left}
+          .bom{color:#16a34a;font-weight:700}.x{overflow-x:auto}li{margin-bottom:10px}</style></head><body>
+          <h1>✈️ Rastreador de passagens</h1><p id="quando"></p>
+          <p><button id="bv" class="on">Passagens (R$)</button><button id="bn">Milhas e pontos</button></p>
+          <section id="v"><select id="origem"></select><select id="destino"></select><select id="cia"></select>
+          <label>Ida de <input id="de" type="date"></label><label>até <input id="ate" type="date"></label>
+          <input id="max" type="number" placeholder="Preço máximo">
+          <div class="x"><table><thead><tr><th>Ida</th><th>Volta</th><th>Rota</th><th>Companhia</th><th>Preço</th><th></th></tr></thead><tbody id="t"></tbody></table></div></section>
+          <section id="n" hidden><select id="programa"></select><ul id="lista"></ul></section>
+          <script>
+          const D=__DADOS__, $=id=>document.getElementById(id);
+          function el(pai,tag,texto){const e=document.createElement(tag);e.textContent=texto||"";pai.appendChild(e);return e}
+          function link(pai,url,texto){const a=el(pai,"a",texto);if(url.startsWith("https://"))a.href=url;a.target="_blank";a.rel="noopener"}
+          function opcoes(id,lista,todos){el($(id),"option",todos).value="";[...new Set(lista.map(x=>x[id]))].sort().forEach(v=>el($(id),"option",v).value=v)}
+          const dia=s=>s?s.split("-").reverse().join("/"):"-", f=id=>$(id).value;
+          function voos(){const t=$("t");t.textContent="";
+            D.voos.filter(v=>(!f("origem")||v.origem==f("origem"))&&(!f("destino")||v.destino==f("destino"))&&(!f("cia")||v.cia==f("cia"))
+              &&(!f("de")||v.data>=f("de"))&&(!f("ate")||v.data<=f("ate"))&&(!f("max")||v.preco<=+f("max")))
+            .sort((a,b)=>a.preco-b.preco).forEach(v=>{const r=el(t,"tr");el(r,"td",dia(v.data));el(r,"td",dia(v.volta));
+              el(r,"td",v.origem+" → "+v.destino);el(r,"td",v.cia);
+              el(r,"td","R$ "+v.preco.toLocaleString("pt-BR")).className=v.preco<=v.teto?"bom":"";link(el(r,"td"),v.link,"Ver")});
+            if(!t.children.length)el(el(t,"tr"),"td","Nada com esses filtros.").colSpan=6}
+          function noticias(){const u=$("lista");u.textContent="";
+            D.news.filter(n=>!f("programa")||n.programa==f("programa")).forEach(n=>link(el(u,"li",n.programa+": "),n.link,n.titulo))}
+          opcoes("origem",D.voos,"Todas as origens");opcoes("destino",D.voos,"Todos os destinos");
+          opcoes("cia",D.voos,"Todas as companhias");opcoes("programa",D.news,"Todos os programas");
+          $("v").oninput=voos;$("n").oninput=noticias;
+          function aba(n){$("v").hidden=n;$("n").hidden=!n;$("bn").className=n?"on":"";$("bv").className=n?"":"on"}
+          $("bv").onclick=()=>aba(false);$("bn").onclick=()=>aba(true);
+          $("quando").textContent="Atualizado em "+D.quando+". Confira o preço no link antes de comprar.";
+          voos();noticias();
+          </script></body></html>"""
+
+          voos, news = [], []
+          for r in json.loads(os.environ["ROTAS"])["rotas"]:
+              d = date.fromisoformat(r["de"])
+              fim = min(date.fromisoformat(r["ate"]), d + timedelta(days=30))
+              dias = r.get("volta_apos_dias", 0)
+              while d <= fim:
+                  if d > date.today():
+                      try:
+                          volta = (d + timedelta(days=dias)).isoformat() if dias else ""
+                          trechos = [FlightQuery(date=d.isoformat(), from_airport=r["origem"], to_airport=r["destino"])]
+                          if dias:
+                              trechos.append(FlightQuery(date=volta, from_airport=r["destino"], to_airport=r["origem"]))
+                          q = create_query(flights=trechos, trip="round-trip" if dias else "one-way", seat="economy",
+                                           passengers=Passengers(adults=1), currency="BRL", language="pt-BR")
+                          js = LexborHTMLParser(fetch_flights_html(q)).css_first(r"script.ds\:1").text()
+                          dados = json.loads(js.split("data:", 1)[1].rsplit(",", 1)[0])
+                          menores = {}
+                          for bloco in (2, 3):   # melhores voos e outros voos
+                              try:
+                                  itens = dados[bloco][0] or []
+                              except (IndexError, TypeError):
+                                  continue
+                              for it in itens:
+                                  try:
+                                      cia, p = " + ".join(it[0][1]), int(it[1][0][1])
+                                  except (IndexError, TypeError, ValueError):
+                                      continue
+                                  if p > 0:
+                                      menores[cia] = min(p, menores.get(cia, p))
+                          for cia, p in menores.items():
+                              voos.append(dict(origem=r["origem"], destino=r["destino"], data=d.isoformat(),
+                                               volta=volta, cia=cia, preco=p, teto=r["preco_max"], link=q.url()))
+                      except Exception as e:
+                          print(f'{r["origem"]}-{r["destino"]} {d}: falhou ({type(e).__name__})')
+                      time.sleep(3)
+                  d += timedelta(days=1)
+          if not voos:
+              raise SystemExit("Nenhum preço encontrado. O site anterior foi mantido.")
+
+          for nome, palavras in PROGRAMAS.items():
+              url = "https://news.google.com/rss/search?" + urllib.parse.urlencode(
+                  {"q": f"{nome} (milhas OR pontos) when:7d", "hl": "pt-BR", "gl": "BR", "ceid": "BR:pt-419"})
+              try:
+                  with urllib.request.urlopen(url, timeout=30) as resp:
+                      itens = ET.fromstring(resp.read()).findall(".//item")
+              except Exception as e:
+                  print(f"Notícias {nome}: falhou ({e})")
+                  continue
+              achadas = [dict(programa=nome, titulo=i.findtext("title", ""), link=i.findtext("link", "")) for i in itens
+                         if re.search(rf"\b(?:{palavras})\b", i.findtext("title", "").rsplit(" - ", 1)[0], re.I)
+                         and re.search(r"milha|ponto|b[ôo]nus|passage|transfer|resgat", i.findtext("title", ""), re.I)]
+              news += achadas[:5]
+
+          agora = datetime.now(timezone(timedelta(hours=-3))).strftime("%d/%m/%Y %H:%M")
+          pacote = json.dumps(dict(voos=voos, news=news, quando=agora)).replace("<", "\\u003c")
+          os.makedirs("public", exist_ok=True)
+          with open("public/index.html", "w", encoding="utf-8") as arq:
+              arq.write(PAGINA.replace("__DADOS__", pacote))
+          print(len(voos), "preços e", len(news), "notícias")
+      - uses: actions/upload-pages-artifact@v4
+        with:
+          path: public
+      - id: publicar
+        uses: actions/deploy-pages@v4
