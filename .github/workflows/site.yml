@@ -1,15 +1,15 @@
 name: Site de passagens
-# >>> EDITE AQUI: rotas, datas e preço bom (preco_max) <<<
+# >>> EDITE AQUI. Cada data gasta 1 busca: use no máximo 7 datas somando as rotas <<<
 env:
   ROTAS: |
     {"rotas": [
-      {"origem": "XAP", "destino": "GRU", "de": "2027-03-10", "ate": "2027-03-14", "preco_max": 600},
-      {"origem": "XAP", "destino": "GIG", "de": "2027-03-10", "ate": "2027-03-14", "volta_apos_dias": 5, "preco_max": 1200},
-      {"origem": "GRU", "destino": "LIS", "de": "2027-03-10", "ate": "2027-03-14", "volta_apos_dias": 10, "preco_max": 4000}
+      {"origem": "XAP", "destino": "GRU", "datas": ["2027-03-10", "2027-03-12", "2027-03-14"], "preco_max": 600},
+      {"origem": "XAP", "destino": "GIG", "datas": ["2027-03-10", "2027-03-12"], "volta_apos_dias": 5, "preco_max": 1200},
+      {"origem": "GRU", "destino": "LIS", "datas": ["2027-03-10", "2027-03-12"], "volta_apos_dias": 10, "preco_max": 4000}
     ]}
 on:
   schedule:
-    - cron: "30 11,23 * * *"   # 8h30 e 20h30 de Brasília
+    - cron: "30 11 * * *"   # 8h30 de Brasília, 1x por dia
   workflow_dispatch:
 permissions:
   pages: write
@@ -19,24 +19,19 @@ concurrency:
 jobs:
   site:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 10
     environment:
       name: github-pages
       url: ${{ steps.publicar.outputs.page_url }}
     steps:
-      - uses: actions/setup-python@v6
-        with:
-          python-version: "3.12"
-      - run: pip install fast-flights==3.1.0 typing_extensions==4.15.0
       - name: Buscar e montar o site
-        shell: python {0}
+        shell: python3 {0}
+        env:
+          SERPAPI_KEY: ${{ secrets.SERPAPI_KEY }}
         run: |
-          import json, os, re, time, urllib.parse, urllib.request
+          import json, os, re, sys, urllib.error, urllib.parse, urllib.request
           import xml.etree.ElementTree as ET
           from datetime import date, datetime, timedelta, timezone
-          from fast_flights import FlightQuery, Passengers, create_query
-          from primp import Client
-          from selectolax.lexbor import LexborHTMLParser
 
           PROGRAMAS = {"Smiles": "Smiles", "Latam Pass": "Latam", "Azul Fidelidade": "Azul",
               "Livelo": "Livelo", "Esfera Santander": "Esfera", "TAP Miles&Go": "TAP",
@@ -81,55 +76,46 @@ jobs:
           voos();noticias();
           </script></body></html>"""
 
-          voos, news, erro = [], [], "nenhum"
-          for r in json.loads(os.environ["ROTAS"])["rotas"]:
-              d = date.fromisoformat(r["de"])
-              fim = min(date.fromisoformat(r["ate"]), d + timedelta(days=30))
+          CHAVE = os.environ.get("SERPAPI_KEY", "").strip()
+          if not CHAVE:
+              sys.exit("Falta o segredo SERPAPI_KEY no GitHub.")
+          hoje = date.today().isoformat()
+          consultas = [(r, d) for r in json.loads(os.environ["ROTAS"])["rotas"] for d in r["datas"] if d > hoje]
+          voos, news, erro = [], [], "nenhuma data futura em ROTAS"
+          for r, ida in consultas[:7]:
               dias = r.get("volta_apos_dias", 0)
-              while d <= fim:
-                  if d > date.today():
-                      try:
-                          volta = (d + timedelta(days=dias)).isoformat() if dias else ""
-                          trechos = [FlightQuery(date=d.isoformat(), from_airport=r["origem"], to_airport=r["destino"])]
-                          if dias:
-                              trechos.append(FlightQuery(date=volta, from_airport=r["destino"], to_airport=r["origem"]))
-                          q = create_query(flights=trechos, trip="round-trip" if dias else "one-way", seat="economy",
-                                           passengers=Passengers(adults=1), currency="BRL", language="pt-BR")
-                          resp = Client(impersonate="chrome_145", impersonate_os="macos", referer=True, cookie_store=True).get(
-                              "https://www.google.com/travel/flights", params=q.params(),
-                              headers={"Cookie": "CONSENT=YES+; SOCS=CAESEwgDEgk0ODE3Nzk3MjQaAmVuIAEaBgiA_LyaBg"})
-                          pag = LexborHTMLParser(resp.text)
-                          script = pag.css_first(r"script.ds\:1")
-                          if script is None:
-                              titulo = pag.css_first("title")
-                              raise RuntimeError(f"Google respondeu {resp.status_code}, pagina: {titulo.text() if titulo else 'sem titulo'} | {resp.url[:70]}")
-                          js = script.text()
-                          dados = json.loads(js.split("data:", 1)[1].rsplit(",", 1)[0])
-                          menores = {}
-                          for bloco in (2, 3):   # melhores voos e outros voos
-                              try:
-                                  itens = dados[bloco][0] or []
-                              except (IndexError, TypeError):
-                                  continue
-                              for it in itens:
-                                  try:
-                                      cia, p = " + ".join(it[0][1]), int(it[1][0][1])
-                                  except (IndexError, TypeError, ValueError):
-                                      continue
-                                  if p > 0:
-                                      menores[cia] = min(p, menores.get(cia, p))
-                          if not menores:
-                              erro = "a pagina veio sem ofertas"
-                          for cia, p in menores.items():
-                              voos.append(dict(origem=r["origem"], destino=r["destino"], data=d.isoformat(),
-                                               volta=volta, cia=cia, preco=p, teto=r["preco_max"], link=q.url()))
-                      except Exception as e:
-                          erro = f"{type(e).__name__}: {e}"
-                          print(f'{r["origem"]}-{r["destino"]} {d}: {erro}', flush=True)
-                      time.sleep(3)
-                  d += timedelta(days=1)
+              volta = (date.fromisoformat(ida) + timedelta(days=dias)).isoformat() if dias else ""
+              p = {"engine": "google_flights", "departure_id": r["origem"], "arrival_id": r["destino"],
+                   "outbound_date": ida, "type": 1 if dias else 2, "currency": "BRL", "hl": "pt-br", "gl": "br",
+                   "api_key": CHAVE}
+              if dias:
+                  p["return_date"] = volta
+              try:
+                  with urllib.request.urlopen("https://serpapi.com/search.json?" + urllib.parse.urlencode(p), timeout=90) as resp:
+                      dados = json.load(resp)
+              except urllib.error.HTTPError as e:
+                  erro = f"HTTP {e.code}: {e.read().decode()[:200]}"
+                  print(erro, flush=True)
+                  continue
+              except Exception as e:
+                  erro = type(e).__name__
+                  print(erro, flush=True)
+                  continue
+              link = dados.get("search_metadata", {}).get("google_flights_url", "https://www.google.com/travel/flights")
+              menores = {}
+              for o in dados.get("best_flights", []) + dados.get("other_flights", []):
+                  cia = " + ".join(dict.fromkeys(t.get("airline", "?") for t in o.get("flights", [])))
+                  preco = o.get("price")
+                  if preco:
+                      menores[cia] = min(preco, menores.get(cia, preco))
+              if not menores:
+                  erro = dados.get("error", "resposta sem voos")
+              print(r["origem"], r["destino"], ida, menores or erro, flush=True)
+              for cia, preco in menores.items():
+                  voos.append(dict(origem=r["origem"], destino=r["destino"], data=ida, volta=volta,
+                                   cia=cia, preco=preco, teto=r["preco_max"], link=link))
           if not voos:
-              raise SystemExit(f"Nenhum preço encontrado. Ultimo erro: {erro}")
+              sys.exit(f"Nenhum preço encontrado. Ultimo erro: {erro}")
 
           for nome, palavras in PROGRAMAS.items():
               url = "https://news.google.com/rss/search?" + urllib.parse.urlencode(
