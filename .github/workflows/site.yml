@@ -34,7 +34,8 @@ jobs:
           import json, os, re, time, urllib.parse, urllib.request
           import xml.etree.ElementTree as ET
           from datetime import date, datetime, timedelta, timezone
-          from fast_flights import FlightQuery, Passengers, create_query, fetch_flights_html
+          from fast_flights import FlightQuery, Passengers, create_query
+          from primp import Client
           from selectolax.lexbor import LexborHTMLParser
 
           PROGRAMAS = {"Smiles": "Smiles", "Latam Pass": "Latam", "Azul Fidelidade": "Azul",
@@ -80,7 +81,7 @@ jobs:
           voos();noticias();
           </script></body></html>"""
 
-          voos, news = [], []
+          voos, news, erro = [], [], "nenhum"
           for r in json.loads(os.environ["ROTAS"])["rotas"]:
               d = date.fromisoformat(r["de"])
               fim = min(date.fromisoformat(r["ate"]), d + timedelta(days=30))
@@ -94,7 +95,15 @@ jobs:
                               trechos.append(FlightQuery(date=volta, from_airport=r["destino"], to_airport=r["origem"]))
                           q = create_query(flights=trechos, trip="round-trip" if dias else "one-way", seat="economy",
                                            passengers=Passengers(adults=1), currency="BRL", language="pt-BR")
-                          js = LexborHTMLParser(fetch_flights_html(q)).css_first(r"script.ds\:1").text()
+                          resp = Client(impersonate="chrome_145", impersonate_os="macos", referer=True, cookie_store=True).get(
+                              "https://www.google.com/travel/flights", params=q.params(),
+                              headers={"Cookie": "CONSENT=YES+; SOCS=CAESEwgDEgk0ODE3Nzk3MjQaAmVuIAEaBgiA_LyaBg"})
+                          pag = LexborHTMLParser(resp.text)
+                          script = pag.css_first(r"script.ds\:1")
+                          if script is None:
+                              titulo = pag.css_first("title")
+                              raise RuntimeError(f"Google respondeu {resp.status_code}, pagina: {titulo.text() if titulo else 'sem titulo'} | {resp.url[:70]}")
+                          js = script.text()
                           dados = json.loads(js.split("data:", 1)[1].rsplit(",", 1)[0])
                           menores = {}
                           for bloco in (2, 3):   # melhores voos e outros voos
@@ -109,15 +118,18 @@ jobs:
                                       continue
                                   if p > 0:
                                       menores[cia] = min(p, menores.get(cia, p))
+                          if not menores:
+                              erro = "a pagina veio sem ofertas"
                           for cia, p in menores.items():
                               voos.append(dict(origem=r["origem"], destino=r["destino"], data=d.isoformat(),
                                                volta=volta, cia=cia, preco=p, teto=r["preco_max"], link=q.url()))
                       except Exception as e:
-                          print(f'{r["origem"]}-{r["destino"]} {d}: falhou ({type(e).__name__})')
+                          erro = f"{type(e).__name__}: {e}"
+                          print(f'{r["origem"]}-{r["destino"]} {d}: {erro}', flush=True)
                       time.sleep(3)
                   d += timedelta(days=1)
           if not voos:
-              raise SystemExit("Nenhum preço encontrado. O site anterior foi mantido.")
+              raise SystemExit(f"Nenhum preço encontrado. Ultimo erro: {erro}")
 
           for nome, palavras in PROGRAMAS.items():
               url = "https://news.google.com/rss/search?" + urllib.parse.urlencode(
